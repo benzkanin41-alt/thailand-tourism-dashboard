@@ -1,4 +1,5 @@
 name: Refresh and Deploy Dashboard
+run-name: ${{ inputs.ui_failure_probe && 'Verify UI gate (expected failure, no deployment)' || 'Refresh and deploy tourism dashboard' }}
 
 on:
   push:
@@ -14,6 +15,11 @@ on:
         required: false
         type: string
         default: ""
+      ui_failure_probe:
+        description: "Verify the UI gate with a deliberate overlap (expected failure; no deployment)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,6 +33,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -61,7 +68,39 @@ jobs:
       - name: Build static dashboard
         run: python work/build_dashboard.py
 
+      - name: Set up Node.js for browser QA
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install pinned browser QA dependencies
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          sudo apt-get install -y fonts-noto-core
+
+      - name: Test candidate UI before deployment
+        id: browser_qa
+        env:
+          QA_OUTPUT_DIR: work/browser-qa/ci
+          QA_FAILURE_PROBE: ${{ inputs.ui_failure_probe && 'overlap' || 'none' }}
+        run: python tests/run_browser_qa.py --failure-probe "$QA_FAILURE_PROBE"
+
+      - name: Verify UI failure detectors
+        run: python tests/run_browser_qa.py --suite guards
+
+      - name: Upload browser QA evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-qa-${{ github.run_id }}
+          path: work/browser-qa/ci/
+          retention-days: 14
+          if-no-files-found: warn
+
       - name: Upload Pages artifact
+        if: ${{ success() }}
         uses: actions/upload-pages-artifact@v3
         with:
           path: outputs

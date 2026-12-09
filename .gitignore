@@ -19,3 +19,4 @@ work/tic_*
 work/tic3_*
 work/verify_dashboard_click.mjs
 *.pyc
+node_modules/

@@ -7,7 +7,7 @@ const outputDir = process.env.QA_OUTPUT_DIR || path.join(__dirname, "..", "work"
 const reports = [];
 const browserErrors = [];
 
-async function audit(page, name) {
+async function audit(page, name, errors = browserErrors) {
   const report = await page.evaluate(name => {
     const intersections = [];
     for (const chartId of ["arrivalsChart", "growthChart"]) {
@@ -31,7 +31,25 @@ async function audit(page, name) {
       ".selected-kicker,.selected-value,.selected-stat strong,#selectedPointPanel .note"
     )].filter(el => el.getClientRects().length && el.scrollWidth > el.clientWidth + 2)
       .map(el => ({ text: el.textContent.trim(), width: el.clientWidth, contentWidth: el.scrollWidth }));
+    const controls = [...document.querySelectorAll(
+      "h1,#freshnessPill,#grainButtons,#segmentMode,#countrySelect,#continentSelect," +
+      "#growthButtons,.check,#lastSix,#allYears,#clearYears"
+    )].filter(el => el.getClientRects().length);
+    const controlIntersections = [];
+    for (let i = 0; i < controls.length; i += 1) {
+      const a = controls[i].getBoundingClientRect();
+      for (let j = i + 1; j < controls.length; j += 1) {
+        const b = controls[j].getBoundingClientRect();
+        if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+            Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+          controlIntersections.push([controls[i].id || controls[i].tagName, controls[j].id || controls[j].tagName]);
+        }
+      }
+    }
     const model = currentModel();
+    const filterMismatch = document.getElementById("segmentMode").value !== state.segmentType ||
+      (state.segmentType === "country" && document.getElementById("countrySelect").value !== state.selectedCountry) ||
+      (state.segmentType === "continent" && document.getElementById("continentSelect").value !== state.selectedContinent);
     const rows = matchingCountryRows();
     const latest = model.monthly.at(-1);
     const expected = rows.length
@@ -42,12 +60,14 @@ async function audit(page, name) {
       viewport: document.documentElement.clientWidth,
       segment: state.segmentType,
       country: state.selectedCountry,
+      filterMismatch,
       grain: state.grain,
       latest: latest.date,
       latestArrivals: latest.arrivals,
       expectedLatest: expected,
       pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       textOverflow: overflow,
+      controlIntersections,
       labelIntersections: intersections,
       arrivalPoints: document.querySelectorAll("#arrivalsChart .point").length,
       visibleArrivalLabels: [...document.querySelectorAll("#arrivalsChart .point-label")]
@@ -56,16 +76,38 @@ async function audit(page, name) {
       countryDetailVisible: !document.getElementById("countryDetailPanel").hidden
     };
   }, name);
+  reports.push(report);
+  assert.equal(errors.length, 0, name + ": JavaScript errors");
+  assert.equal(report.filterMismatch, false, name + ": filter state mismatch");
   assert.equal(report.pageOverflow, 0, name + ": page overflow");
   assert.equal(report.textOverflow.length, 0, name + ": text overflow");
+  assert.equal(report.controlIntersections.length, 0, name + ": overlapping headings or controls");
   assert.equal(Number(report.latestArrivals), Number(report.expectedLatest), name + ": aggregate mismatch");
   assert.ok(report.arrivalPoints > 0, name + ": missing arrival graph");
-  reports.push(report);
+  assert.ok(report.growthPoints > 0, name + ": missing growth graph");
+  assert.equal(report.labelIntersections.length, 0, name + ": overlapping graph point labels");
   return report;
 }
 
-(async () => {
+async function injectFailureProbe(page, probe) {
+  if (!probe || probe === "none") return;
+  assert.equal(probe, "overlap", "Unknown UI failure probe");
+  await page.evaluate(() => {
+    const labels = [...document.querySelectorAll("#arrivalsChart .point-label")].slice(0, 2);
+    if (labels.length !== 2) throw new Error("Failure probe requires two graph labels");
+    for (const label of labels) {
+      label.setAttribute("x", "100");
+      label.setAttribute("y", "100");
+      label.setAttribute("visibility", "visible");
+      label.style.display = "inline";
+    }
+  });
+}
+
+async function run() {
   fs.mkdirSync(outputDir, { recursive: true });
+  let activePage;
+  let failure = null;
   const browser = await chromium.launch({
     executablePath: process.env.PLAYWRIGHT_BROWSER_EXECUTABLE ||
       (process.platform === "win32" ? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" : undefined),
@@ -75,9 +117,12 @@ async function audit(page, name) {
     for (const width of [1440, 768, 390, 320]) {
       const context = await browser.newContext({ viewport: { width, height: 1000 } });
       const page = await context.newPage();
+      activePage = page;
       page.on("pageerror", error => browserErrors.push({ width, error: error.message }));
       await page.goto(baseUrl, { waitUntil: "load" });
       await page.waitForSelector("#arrivalsChart svg");
+      await page.evaluate(() => document.fonts.ready);
+      await injectFailureProbe(page, process.env.QA_FAILURE_PROBE);
       if (width === 1440) {
         const countryChecks = await page.evaluate(() => {
           const originalCountry = state.selectedCountry;
@@ -176,10 +221,13 @@ async function audit(page, name) {
           await audit(page, continent + "-" + grain + "-" + width);
         }
       }
+      await page.selectOption("#segmentMode", "total");
+      await page.click('[data-grain="monthly"]');
+      await page.click("#lastSix");
+      await audit(page, "return-to-national-" + width);
       await context.close();
     }
     const labelCollisions = reports.filter(report => report.labelIntersections.length);
-    fs.writeFileSync(path.join(outputDir, "browser-qa.json"), JSON.stringify({ reports, browserErrors, labelCollisions }, null, 2));
     console.log(JSON.stringify({
       reports: reports.length,
       browserErrors,
@@ -191,10 +239,32 @@ async function audit(page, name) {
     }, null, 2));
     assert.equal(browserErrors.length, 0);
     assert.equal(labelCollisions.length, 0, "Overlapping graph point labels");
+    assert.ok(!process.env.QA_FAILURE_PROBE || process.env.QA_FAILURE_PROBE === "none",
+      "Deliberate UI failure probe unexpectedly passed");
+  } catch (error) {
+    failure = error.stack || String(error);
+    if (activePage && !activePage.isClosed()) {
+      try {
+        await activePage.screenshot({ path: path.join(outputDir, "failure.jpg"), fullPage: true,
+          type: "jpeg", quality: 65, timeout: 5000 });
+      } catch (screenshotError) {
+        console.error("Failure screenshot unavailable: " + screenshotError.message);
+      }
+    }
+    throw error;
   } finally {
+    const labelCollisions = reports.filter(report => report.labelIntersections.length);
+    fs.writeFileSync(path.join(outputDir, "browser-qa.json"), JSON.stringify({
+      status: failure ? "failed" : "passed", failure, reports, browserErrors, labelCollisions
+    }, null, 2));
     await browser.close();
   }
-})().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+}
+
+module.exports = { audit, injectFailureProbe };
+if (require.main === module) {
+  run().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

@@ -370,11 +370,11 @@
   },
   "trend_inbound_csv_url": "https://ckan.mots.go.th/dataset/445c66d8-a06a-49d9-adfc-35faca6fc785/resource/faffc63c-9507-451a-80b7-554cc0787368/download/est_2024_04_01.csv",
   "world_bank_api": "https://api.worldbank.org/v2/country/THA/indicator/ST.INT.ARVL?format=json&per_page=80",
-  "crawl_at": "2026-12-12T22:08:12",
+  "crawl_at": "2026-12-19T21:27:24",
   "world_bank_validation": {
-    "mode": "live",
-    "source_last_updated": "2026-11-11",
-    "snapshot_sha256": null,
-    "warning": null
+    "mode": "verified_snapshot",
+    "source_last_updated": "2026-07-13",
+    "snapshot_sha256": "dc0da83006d9507f84358ea56d3b5a15f20da7f7e5979028b106d80b8db8fd6e",
+    "warning": "World Bank API unavailable (HTTPError); historical annual checks use the verified snapshot"
   }
 }
